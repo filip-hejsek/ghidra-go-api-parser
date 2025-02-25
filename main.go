@@ -1,18 +1,18 @@
 package main
 
 import (
+	"bufio"
 	"encoding/json"
 	"flag"
 	"fmt"
 	"go/parser"
 	"go/token"
-	"go/types"
-	"log"
 	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
 	"sync"
+	"time"
 
 	"golang.org/x/tools/go/packages"
 	"golang.org/x/tools/go/types/typeutil"
@@ -31,17 +31,6 @@ import (
 var architectures []string
 var architectureSet Set[string]
 var buildConstraints map[string]map[string]bool
-
-func check(err error) {
-	if err != nil {
-		log.Panicln(err)
-	}
-}
-
-func check1[T any](arg1 T, err error) T {
-	check(err)
-	return arg1
-}
 
 func dirwalk(ch chan<- string) {
 	for dir := range dirWalkF {
@@ -215,18 +204,13 @@ func pkgDeps(inCh <-chan pkgArch, outCh chan<- pkgArch, wg *sync.WaitGroup) {
 
 func pkgExtract(inCh <-chan pkgArch, outCh chan<- pkgDataArch, wg *sync.WaitGroup) {
 	for pa := range inCh {
-		pkgD := newPkgData()
+		pkg := newPkgData()
 		scope := pa.pkg.Scope()
 		for _, name := range scope.Names() {
-			switch obj := scope.Lookup(name).(type) {
-			case *types.Func:
-				pkgD.parseFunc(obj)
-			case *types.TypeName:
-				pkgD.parseType(obj)
-			}
+			pkg.processObject(scope.Lookup(name))
 		}
 
-		outCh <- pkgDataArch{pkgD: pkgD, arch: pa.arch}
+		outCh <- pkgDataArch{pkgD: pkg, arch: pa.arch}
 	}
 
 	wg.Done()
@@ -239,7 +223,7 @@ func pkgSeen(key string) bool {
 	return alreadyPresent
 }
 
-func pkgMerge(inCh <-chan pkgDataArch, outPath string) {
+func pkgMerge(inCh <-chan pkgDataArch, outPath string) map[string]*pkgData {
 	allPkgs := make(map[string]*pkgData, len(buildConstraints))
 	for _, arch := range architectures {
 		allPkgs[arch] = newPkgData()
@@ -259,6 +243,23 @@ func pkgMerge(inCh <-chan pkgDataArch, outPath string) {
 
 	data := check1(json.Marshal(allPkgs))
 	check(os.WriteFile(outPath, data, 0o666))
+
+	return allPkgs
+}
+
+func outputStats(allPkgs map[string]*pkgData) {
+	pkgCount := 0
+	funcCount := 0
+	dataTypeCount := 0
+
+	for _, pkgD := range allPkgs {
+		pkgCount++
+		funcCount += len(pkgD.Funcs)
+		dataTypeCount += len(pkgD.Types)
+	}
+
+	fmt.Printf("Elapsed: %d ms\n", (time.Now().UnixMilli() - startMS))
+	fmt.Printf("Packages: %d\nFunctions: %d\nData types: %d\n", pkgCount, funcCount, dataTypeCount)
 }
 
 func closeChanWait[T any](wg *sync.WaitGroup, ch chan T) {
@@ -269,11 +270,10 @@ func closeChanWait[T any](wg *sync.WaitGroup, ch chan T) {
 const BUFSIZE = 1000
 
 var (
-	sourceRoot    string
-	outPath       string
 	goVersion     string
-	permitInvalid bool
 	getCgo        bool
+	startMS       int64 = time.Now().UnixMilli()
+	noReturnFuncs Set[string]
 )
 
 func lateInit() {
@@ -282,17 +282,49 @@ func lateInit() {
 	buildConstraints = getBuildConstraints()
 }
 
+func readNoReturnFuncs(fname string) {
+	if len(fname) == 0 {
+		return
+	}
+	file, err := os.Open(fname)
+	if err != nil {
+		return
+	}
+	defer file.Close()
+
+	lines := []string{}
+	scanner := bufio.NewScanner(file)
+	for scanner.Scan() {
+		text := strings.TrimSpace(scanner.Text())
+		if len(text) == 0 || strings.HasPrefix(text, "#") {
+			continue
+		}
+		lines = append(lines, text)
+	}
+	noReturnFuncs = makeSet(lines)
+}
+
 func main() {
+	var (
+		sourceRoot   string
+		noReturnFile string
+		outPath      string
+	)
+
 	flag.StringVar(&sourceRoot, "src", "", "path to directory with source code to examine")
 	flag.StringVar(&outPath, "out", "", "path to file to dump json results in")
 	flag.StringVar(&goVersion, "version", strings.Split(runtime.Version(), " ")[0], "go version to use, in go1.${minor}.${patch} format")
-	flag.BoolVar(&permitInvalid, "permit_invalid", false, "permit \"invalid type\" results")
 	flag.BoolVar(&getCgo, "get_cgo", false, "get per-arch cgo definitions")
+	flag.StringVar(&noReturnFile, "noret", "", "path to text file with names of functions that do not return")
 	flag.Parse()
 	if sourceRoot == "" || outPath == "" {
 		flag.PrintDefaults()
 		return
 	}
+	readNoReturnFuncs(noReturnFile)
+
+	//runtime.GOMAXPROCS(1)
+	numProcs := runtime.GOMAXPROCS(0)
 
 	lateInit()
 
@@ -304,8 +336,6 @@ func main() {
 	buildChan := make(chan pkgArch, BUFSIZE)
 	depsChan := make(chan pkgArch, BUFSIZE)
 	extractedChan := make(chan pkgDataArch, BUFSIZE)
-
-	numProcs := runtime.GOMAXPROCS(0)
 
 	var pkgParseWg, buildWg, depsWg, pkgExtractWg sync.WaitGroup
 	for _, wg := range []*sync.WaitGroup{&pkgParseWg, &buildWg, &depsWg, &pkgExtractWg} {
@@ -326,5 +356,7 @@ func main() {
 	go closeChanWait(&depsWg, depsChan)
 	go closeChanWait(&pkgExtractWg, extractedChan)
 
-	pkgMerge(extractedChan, absOutPath)
+	allPkgs := pkgMerge(extractedChan, absOutPath)
+
+	outputStats(allPkgs)
 }

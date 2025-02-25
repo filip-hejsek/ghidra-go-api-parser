@@ -1,6 +1,6 @@
 #!/bin/bash
 
-: ${go_dir:=~/src/go}
+: ${go_dir:=~/github/go}
 fake_goroot=$(mktemp -d)
 
 cleanup_fake_goroot() {
@@ -32,12 +32,12 @@ build_for_tag() {
 		done
 	)
 
-	time ./go-api-parser -get_cgo -src=$root -out=results/${tag}.json -version=$tag || exit $?
+	time ./go-api-parser -get_cgo -src=$root -out=results/${tag}.json -version=$tag  -noret ./noreturnfuncs || exit $?
 }
 
 main() {
 	# ensure latest code is being used
-	GOEXPERIMENT=rangefunc go build
+	#GOEXPERIMENT=rangefunc go build
 	setup_fake_goroot
 	trap cleanup_fake_goroot EXIT
 	export GOROOT="$fake_goroot"

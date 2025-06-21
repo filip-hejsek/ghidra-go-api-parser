@@ -8,12 +8,14 @@ import (
 	"go/parser"
 	"go/token"
 	"go/types"
+	"os"
 	"strings"
 
 	"golang.org/x/tools/go/types/typeutil"
 )
 
 func parseDiscardFuncBody(fset *token.FileSet, filename string, src []byte) (*ast.File, error) {
+	//fmt.Printf("parse func bodies: %s\n", filename)
 	f, err := parser.ParseFile(fset, filename, src, 0)
 	if err != nil {
 		return nil, err
@@ -28,34 +30,14 @@ func parseDiscardFuncBody(fset *token.FileSet, filename string, src []byte) (*as
 	return f, nil
 }
 
-func (pkg *pkgData) processFunc(obj *types.Func) {
-
-	name := obj.FullName()
-	if _, ok := pkg.Funcs[name]; ok {
-		return
+func (pkg *pkgData) typeExists(name string) bool {
+	if name == "" {
+		return false
 	}
-
-	sig := obj.Type().(*types.Signature)
-	var funcflags uint = 0
-	if sig.Variadic() {
-		funcflags |= FuncFlags_VarArg
+	if _, exists := pkg.Types[name]; exists {
+		return true
 	}
-	typeParams := typeParamsListToSlice(sig.TypeParams())
-	if len(typeParams) != 0 {
-		funcflags |= FuncFlags_Generic
-	}
-	if noReturnFuncs.Contains(name) {
-		funcflags |= FuncFlags_NoReturn
-	}
-
-	pkg.Funcs[name] = FuncDef{
-		Params:     tupToSlice(sig.Params()),
-		Results:    tupToSlice(sig.Results()),
-		TypeParams: typeParams,
-		Flags:      funcflags,
-	}
-
-	pkg.processSignature(sig)
+	return false
 }
 
 func (pkg *pkgData) processSignature(sig *types.Signature) {
@@ -82,11 +64,13 @@ func (pkg *pkgData) processIntEnumConst(constDef *types.Const) {
 }
 
 func (pkg *pkgData) processObject(obj types.Object) {
+	//fmt.Printf("processObject: %s - %s, %T: %s\n", getTypeName(obj.Type()), obj.Type(), obj, obj)
+
 	switch obj := obj.(type) {
 	case *types.Func:
 		pkg.processFunc(obj)
 	case *types.TypeName:
-		pkg.processTypeName(obj)
+		pkg.processType(obj.Type())
 	case *types.Builtin:
 		// nothing
 	case *types.Const:
@@ -100,91 +84,140 @@ func (pkg *pkgData) processObject(obj types.Object) {
 	}
 }
 
-func (pkg *pkgData) processTypeName(tn *types.TypeName) {
-	pkg.processType(tn.Type())
+func (pkg *pkgData) processFunc(f *types.Func) {
+	name := f.FullName()
+	//fmt.Printf("processFunc: %s: %s\n", name, f)
+	if _, alreadyPresent := pkg.Funcs[name]; !alreadyPresent {
+		pkg.Funcs[name] = *NewFuncDef(f, pkg.getSourcePosition(f.Pos()))
+		pkg.processSignature(f.Type().(*types.Signature))
+	}
 }
 
-func (pkg *pkgData) processNamedType(name string, tt types.Type) {
-	if _, ok := pkg.Types[name]; ok {
-		// don't reprocess same type
-		return
-	}
-	if strings.Contains(name, "*Pointer") {
-		fmt.Println("atomic pointer")
-	}
+func (pkg *pkgData) processType(origType types.Type) {
+	//fmt.Printf("processType %s(%T)(isanon=%t)=%s\n", getTypeName(origType), origType, isAnonType(origType), origType)
 
-	typeToProcess := tt
-	var typeParamList *types.TypeParamList
-	if namedT, ok := typeToProcess.(*types.Named); ok {
-		typeToProcess = namedT.Underlying()
-		typeParamList = namedT.TypeParams()
-	}
-	if typeParamList != nil {
-		//fmt.Println("sdf")
+	if _, matches := origType.(*types.TypeParam); matches {
+		// skip generics type param (eg. data type like "T")
+		return
 	}
 
 	var skipMethods bool = false
-	switch t := typeToProcess.(type) {
+	var typeParamList *types.TypeParamList
+	var name string = ""
+	var typeToRecurse = origType
+
+	switch specificType := origType.(type) {
+	case *types.Named:
+		name = getTypeName(origType)
+		typeParamList = specificType.TypeParams()
+		typeToRecurse = specificType.Underlying()
 	case *types.Alias:
+		name = getTypeName(origType)
+	case *types.Struct, *types.Interface, *types.Signature:
+		// generate an anon name for struct/iface/sig.
+		name = getTypeName(origType)
+	}
+
+	if pkg.typeExists(name) {
+		// don't reprocess same named type
+		//fmt.Printf("skip %s\n", name)
+		return
+	}
+
+	pos := pkg.getTypeSourcePosition(origType)
+
+	switch t := typeToRecurse.(type) {
+	case *types.Alias:
+		//fmt.Printf("alias %s %s\n", name, t.Rhs())
 		aliasTP := typeParamsListToSlice(t.TypeParams())
 		if len(aliasTP) != 0 {
-			fmt.Println("alias type params: ", aliasTP)
+			//fmt.Println("alias type params: ", aliasTP)
 		}
-		pkg.processAlias(name, t)
-		skipMethods = true
+		rhsType := t.Rhs()
+		rhsName := getTypeName(rhsType)
+		//fmt.Printf("processAlias: %s=%s(%T)\n", name, rhsName, rhsType)
+		// TODO: use aliasType.typeArgs / typeParams
+		pkg.Types[name] = NewAliasDef(rhsName, pkg.getTypeSourcePosition(t))
+
+		pkg.processType(rhsType)
+
 	case *types.Basic:
-		pkg.processBasic(name, t)
+		if name != "" {
+			// should only get here for a named basic types, not undecorated basic types
+			pkg.Types[name] = NewAliasDef(t.Name(), pkg.getTypeSourcePosition(origType))
+			//fmt.Printf("newbasic: %s=%s, orig=%s(%T)\n", name, t.Name(), origType, origType)
+		}
 	case *types.Struct:
-		pkg.processStruct(name, t, typeParamList)
+		pkg.processStruct(name, t, typeParamList, pos)
 	case *types.Interface:
 		pkg.processInterface(name, t)
-		skipMethods = true
+		//skipMethods = true
 	case *types.Pointer:
 		pkg.processType(t.Elem())
+		if name != "" {
+			pkg.Types[name] = NewAliasDef(getTypeName(t), pos)
+		}
 	case *types.Array:
 		pkg.processType(t.Elem())
+		if name != "" {
+			pkg.Types[name] = NewAliasDef(getTypeName(t), pos)
+		}
 	case *types.Slice:
 		pkg.processType(t.Elem())
+		if name != "" {
+			pkg.Types[name] = NewAliasDef(getTypeName(t), pos)
+		}
 	case *types.Map:
 		pkg.processType(t.Key())
 		pkg.processType(t.Elem())
+		if name != "" {
+			pkg.Types[name] = NewAliasDef(getTypeName(t.Underlying()), pos)
+		}
 	case *types.Chan:
 		pkg.processType(t.Elem())
 	case *types.Signature:
-		pkg.processFuncdef(name, t)
+		pkg.processFuncdef(name, t, pos)
 	default:
-		_ = tt.Underlying().(*types.Basic)
+		fmt.Printf("unhandled type %s(%T), %s\n", name, t, t)
+		//_ = tt.Underlying().(*types.Basic)
 	}
 
-	if !skipMethods {
-		pkg.processMethods(tt)
-	}
-}
-
-func (pkg *pkgData) processType(t types.Type) {
-	switch dt := t.(type) {
-	case *types.TypeParam:
-		// skip generics type param (eg. data type like "T")
-	default:
-		tname := getTypeName(dt)
-		pkg.processNamedType(tname, t)
-
+	if _, matches := origType.(*types.Named); !skipMethods && matches {
+		//fmt.Printf("processType methods %s(%T)\n", origType, origType)
+		pkg.processMethods(origType)
 	}
 }
 
-func (pkg *pkgData) processBasic(name string, t *types.Basic) {
-	if name == t.Name() {
-		// don't bother to record the identity of a normal basic type
-		return
+func (pkg *pkgData) getTypeSourcePosition(t types.Type) string {
+	switch t := t.(type) {
+	case *types.Named:
+		return pkg.getSourcePosition(t.Obj().Pos())
+	case *types.Alias:
+		return pkg.getSourcePosition(t.Obj().Pos())
 	}
-	pkg.Types[name] = NewBasicDef(t.Name())
+	return ""
 }
 
-func (pkg *pkgData) processAlias(name string, t *types.Alias) {
-	rhsType := t.Rhs()
-	rhsName := getTypeName(rhsType)
-
-	pkg.Types[name] = NewAliasDef(rhsName)
+func (pkg *pkgData) getSourcePosition(pos token.Pos) string {
+	position := pkg.parseConfig.Fset.Position(pos)
+	posStr := position.String()
+	if posStr == "-" {
+		return ""
+	} else if cutStr, found := strings.CutPrefix(posStr, sourceRoot); found {
+		return "$GOROOT/" + cutStr
+	} else if cutStr, found := strings.CutPrefix(posStr, goModCacheDir); found {
+		if toolChainStr, found2 := strings.CutPrefix(cutStr, "golang.org/toolchain@"); found2 {
+			// with 1.24+, catch when golang toolchain source is is compiled under the mod directory and coerce it to look like it was under GOROOT
+			srcSlashStr := string(os.PathSeparator) + "src" + string(os.PathSeparator)
+			slashIndex := strings.Index(toolChainStr, srcSlashStr)
+			if slashIndex >= 0 {
+				return "$GOROOT/" + toolChainStr[slashIndex+len(srcSlashStr):]
+			}
+		} else {
+			return "$GOMODROOT/" + cutStr
+		}
+	}
+	return ""
 }
 
 // false if method comes from embedded struct field
@@ -196,34 +229,66 @@ func selfMethod(objT types.Type, f types.Object) bool {
 
 func (pkg *pkgData) processMethods(t types.Type) {
 	for _, method := range typeutil.IntuitiveMethodSet(t, nil) {
-		methodO := method.Obj()
-		if selfMethod(t, methodO) {
-			pkg.processMethod(methodO)
-		}
+		methodObj := method.Obj()
+		//fmt.Printf("processMethods: %s(%T), method=%s\n", t, t, methodObj)
+		//if selfMethod(t, methodO) {
+		pkg.processMethod(methodObj)
+		//}
 	}
 }
 
 func (pkg *pkgData) processMethod(method types.Object) {
 	sig := method.Type().(*types.Signature)
 	recvT := sig.Recv().Type()
+
+	if aliasType, ok := recvT.(*types.Alias); ok {
+		// this controls how a method defined for AliasType ("type AliasType = BaseType", and "func (AliasType) foo()")
+		// as just being defined as "func (BaseType) foo()" instead of refering to the AliasType
+		recvT = aliasType.Rhs()
+	}
+
+	var methodflags uint = 0
+	var recvName string
+
+	switch specificRecvT := recvT.(type) {
+	case *types.Pointer:
+		// pointer receiver: {pkg}.(*{receiver_type}).{method_name}, e.g main.(*base).xyzzy
+		methodflags = FuncFlags_Method
+		recvName = fmt.Sprintf("(%s)", getTypeName(specificRecvT))
+	// case *types.Interface:
+	// 	// 'interface' receiver (ie. fake recv string, doesn't happen in real life): {pkg}.(ifacename).{method_name}
+	// 	methodflags = FuncFlags_InterfaceFunc
+	// 	recvName = fmt.Sprintf("(%s)", getTypeName(specificRecvT))
+	case *types.Named:
+		if _, isIFace := specificRecvT.Underlying().(*types.Interface); isIFace {
+			methodflags = FuncFlags_InterfaceFunc
+			recvName = fmt.Sprintf("(%s)", getTypeName(specificRecvT))
+		} else {
+			// value receiver: {pkg}.{receiver_type}.{method_name}, e.g main.base.xyzzy
+			methodflags = FuncFlags_Method
+			recvName = specificRecvT.Obj().Name() // don't use full package path string for the recv name because the method's package name will already be directly in front of this name
+		}
+	default:
+		//fmt.Print("sdfasdf")
+	}
+	// we are not constructing the pkg path for the recv type based on the method obj info... hopefully it won't be in conflict
+	var pkgPath = ""
+	if method.Pkg() != nil {
+		pkgPath = method.Pkg().Path() + "."
+	}
+	methodName := fmt.Sprintf("%s%s.%s", pkgPath, recvName, method.Name())
+
+	if _, alreadyExists := pkg.Funcs[methodName]; alreadyExists {
+		return
+	}
+
+	recvTypeParams := typeParamsListToSlice(sig.RecvTypeParams())
+	//typeParams := typeParamsListToSlice(sig.TypeParams())
+
 	recvVarName := sig.Recv().Name()
 	if recvVarName == "" || recvVarName == "_" {
 		recvVarName = "self"
 	}
-
-	var recvName string
-	if t, ok := recvT.Underlying().(*types.Pointer); ok {
-		// pointer receiver: {pkg}.(*{receiver_type}).{method_name}, e.g main.(*base).xyzzy
-		recvName = fmt.Sprintf("(*%s)", t.Elem().(*types.Named).Obj().Name())
-	} else {
-		// value receiver: {pkg}.{receiver_type}.{method_name}, e.g main.base.xyzzy
-		recvName = recvT.(*types.Named).Obj().Name()
-	}
-
-	methodName := fmt.Sprintf("%s.%s.%s", method.Pkg().Path(), recvName, method.Name())
-
-	recvTypeParams := typeParamsListToSlice(sig.RecvTypeParams())
-	//typeParams := typeParamsListToSlice(sig.TypeParams())
 
 	baseParams := tupToSlice(sig.Params())
 	realParams := make([]NameTypePair, 1, len(baseParams)+1)
@@ -235,7 +300,6 @@ func (pkg *pkgData) processMethod(method types.Object) {
 
 	results := tupToSlice(sig.Results())
 
-	var methodflags uint = FuncFlags_Method
 	if len(recvTypeParams) != 0 {
 		methodflags |= FuncFlags_Generic
 	}
@@ -251,21 +315,21 @@ func (pkg *pkgData) processMethod(method types.Object) {
 }
 
 func (pkg *pkgData) processInterface(name string, iface *types.Interface) {
-	pkg.Types[name] = NewInterfaceDef()
+	pkg.Types[name] = NewInterfaceDef("")
 	for i := range iface.NumMethods() {
 		method := iface.Method(i)
 		pkg.processSignature(method.Signature())
 	}
 }
 
-func (pkg *pkgData) processStruct(name string, obj *types.Struct, typeParams *types.TypeParamList) {
+func (pkg *pkgData) processStruct(name string, structType *types.Struct, typeParams *types.TypeParamList, pos string) {
 	// put empty placeholder in global lookup map to avert recursion
 	pkg.Types[name] = NewEmptyStructDef()
 
-	numFields := obj.NumFields()
+	numFields := structType.NumFields()
 	fields := make([]NameTypePair, numFields)
 	for i := range numFields {
-		field := obj.Field(i)
+		field := structType.Field(i)
 		fields[i] = NameTypePair{
 			Name:     field.Name(),
 			DataType: getTypeName(field.Origin().Type()),
@@ -273,16 +337,16 @@ func (pkg *pkgData) processStruct(name string, obj *types.Struct, typeParams *ty
 		pkg.processType(field.Origin().Type())
 	}
 
-	pkg.Types[name] = NewStructDef(fields, typeParamsListToSlice(typeParams))
+	pkg.Types[name] = NewStructDef(fields, typeParamsListToSlice(typeParams), pos)
 }
 
-func (pkg *pkgData) processFuncdef(name string, sig *types.Signature) {
+func (pkg *pkgData) processFuncdef(name string, sig *types.Signature, pos string) {
 	pkg.Types[name] = NewEmptyFuncTypeDef()
 
 	pkg.processTup(sig.Params())
 	pkg.processTup(sig.Results())
 
-	pkg.Types[name] = NewFuncTypeDef(tupToSlice(sig.Params()), tupToSlice(sig.Results()), typeParamsListToSlice(sig.TypeParams()), 0)
+	pkg.Types[name] = NewFuncTypeDef(tupToSlice(sig.Params()), tupToSlice(sig.Results()), typeParamsListToSlice(sig.TypeParams()), 0, pos)
 }
 
 func typeParamsListToSlice(typeParams *types.TypeParamList) []string {
@@ -290,7 +354,7 @@ func typeParamsListToSlice(typeParams *types.TypeParamList) []string {
 		return []string{}
 	}
 	tParamsArr := make([]string, typeParams.Len())
-	fmt.Println("type params found: ", typeParams.Len())
+	//fmt.Println("type params found: ", typeParams.Len())
 
 	for i := range typeParams.Len() {
 		tParamsArr[i] = typeParams.At(i).String()

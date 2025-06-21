@@ -22,14 +22,19 @@ type FuncTypeDef struct {
 	Kind       string
 	Params     []NameTypePair
 	Results    []NameTypePair
-	TypeParams []string
-	Flags      uint
+	TypeParams []string `json:",omitempty"`
+	Flags      uint     `json:",omitempty"`
+	Position   string   `json:",omitempty"`
 }
 
 func (fd FuncTypeDef) equals(other equalsI) bool {
 	otherFD, ok := other.(FuncTypeDef)
-	return ok && slices.Equal(fd.Params, otherFD.Params) &&
-		slices.Equal(fd.Results, otherFD.Results) && slices.Equal(fd.TypeParams, otherFD.TypeParams) && fd.Flags == otherFD.Flags
+	return ok &&
+		slices.Equal(fd.Params, otherFD.Params) &&
+		slices.Equal(fd.Results, otherFD.Results) &&
+		slices.Equal(fd.TypeParams, otherFD.TypeParams) &&
+		fd.Flags == otherFD.Flags &&
+		fd.Position == otherFD.Position
 }
 
 func (fd FuncTypeDef) KindStr() string {
@@ -42,13 +47,14 @@ func NewEmptyFuncTypeDef() FuncTypeDef {
 	}
 }
 
-func NewFuncTypeDef(Params []NameTypePair, Results []NameTypePair, TypeParams []string, Flags uint) FuncTypeDef {
+func NewFuncTypeDef(Params []NameTypePair, Results []NameTypePair, TypeParams []string, Flags uint, pos string) FuncTypeDef {
 	return FuncTypeDef{
 		Kind:       TypeDefKind_Func,
 		Params:     Params,
 		Results:    Results,
 		TypeParams: TypeParams,
 		Flags:      Flags,
+		Position:   pos,
 	}
 }
 
@@ -56,13 +62,17 @@ func NewFuncTypeDef(Params []NameTypePair, Results []NameTypePair, TypeParams []
 type StructDef struct {
 	TypeDef    `json:"-"`
 	Kind       string
-	Fields     []NameTypePair
-	TypeParams []string
+	Fields     []NameTypePair `json:",omitempty"`
+	TypeParams []string       `json:",omitempty"`
+	Position   string         `json:",omitempty"`
 }
 
 func (sd StructDef) equals(other equalsI) bool {
 	otherSD, ok := other.(StructDef)
-	return ok && slices.Equal(sd.Fields, otherSD.Fields) && slices.Equal(sd.TypeParams, otherSD.TypeParams)
+	return ok &&
+		slices.Equal(sd.Fields, otherSD.Fields) &&
+		slices.Equal(sd.TypeParams, otherSD.TypeParams) &&
+		sd.Position == otherSD.Position
 }
 
 func (sd StructDef) KindStr() string {
@@ -75,83 +85,66 @@ func NewEmptyStructDef() StructDef {
 	}
 }
 
-func NewStructDef(Fields []NameTypePair, TypeParams []string) StructDef {
+func NewStructDef(Fields []NameTypePair, TypeParams []string, pos string) StructDef {
 	return StructDef{
 		Kind:       TypeDefKind_Struct,
 		Fields:     Fields,
 		TypeParams: TypeParams,
+		Position:   pos,
 	}
 }
 
 //----------------------------------------------------------------------------------
 
 type InterfaceDef struct {
-	TypeDef `json:"-"`
-	Kind    string
+	TypeDef  `json:"-"`
+	Kind     string
+	Position string `json:",omitempty"`
 }
 
 func (id InterfaceDef) equals(other equalsI) bool {
-	_, ok := other.(InterfaceDef)
-	return ok
+	otherId, ok := other.(InterfaceDef)
+	return ok &&
+		id.Position == otherId.Position
 }
 
 func (id InterfaceDef) KindStr() string {
 	return id.Kind
 }
 
-func NewInterfaceDef() InterfaceDef {
+func NewInterfaceDef(pos string) InterfaceDef {
 	return InterfaceDef{
-		Kind: TypeDefKind_Interface,
+		Kind:     TypeDefKind_Interface,
+		Position: pos,
 	}
 }
 
 //----------------------------------------------------------------------------------
 
 type AliasDef struct {
-	TypeDef `json:"-"`
-	Kind    string
-	Target  string
+	TypeDef  `json:"-"`
+	Kind     string
+	Target   string
+	Position string `json:",omitempty"`
 }
 
 func (ad AliasDef) equals(other equalsI) bool {
 	otherAD, ok := other.(AliasDef)
-	return ok && ad == otherAD
+	return ok &&
+		ad.Target == otherAD.Target &&
+		ad.Position == otherAD.Position
 }
 
 func (ad AliasDef) KindStr() string {
 	return ad.Kind
 }
 
-func NewAliasDef(Target string) AliasDef {
+func NewAliasDef(Target string, pos string) AliasDef {
 	return AliasDef{
-		Kind:   TypeDefKind_Alias,
-		Target: Target,
+		Kind:     TypeDefKind_Alias,
+		Target:   Target,
+		Position: pos,
 	}
-}
-
-//----------------------------------------------------------------------------------
-
-type BasicDef struct {
-	TypeDef    `json:"-"`
-	Kind       string
-	DataType   string
-	EnumValues map[string]string `json:"-"`
-}
-
-func NewBasicDef(DataType string) BasicDef {
-	return BasicDef{
-		Kind:     TypeDefKind_Basic,
-		DataType: DataType,
-	}
-}
-
-func (bd BasicDef) equals(other equalsI) bool {
-	otherBD, ok := other.(BasicDef)
-	return ok && bd.DataType == otherBD.DataType
-}
-
-func (bd BasicDef) KindStr() string {
-	return bd.Kind
 }
 
 //----------------------------------------------------------------------------------

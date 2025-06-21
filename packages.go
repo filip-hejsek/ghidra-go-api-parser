@@ -3,6 +3,8 @@ package main
 import (
 	"go/types"
 	"maps"
+
+	"golang.org/x/tools/go/packages"
 )
 
 type buildInfo struct {
@@ -11,13 +13,9 @@ type buildInfo struct {
 }
 
 type pkgArch struct {
-	pkg  *types.Package
-	arch string
-}
-
-type pkgDataArch struct {
-	pkgD *pkgData
-	arch string
+	pkg         *types.Package
+	parseConfig *packages.Config
+	arch        string
 }
 
 type pkgData struct {
@@ -26,13 +24,30 @@ type pkgData struct {
 
 	// TODO: enumvalues are captured but not used in pkg arch merge / splitting
 	EnumValues map[string]map[string]string `json:"-"` // EnumValues[enumName] -> map[enumValName] -> enumValValueStr
+
+	parseConfig *packages.Config
 }
 
-func newPkgData() *pkgData {
+type pkgDataArch struct {
+	pkgD        *pkgData
+	arch        string
+	packageName string
+}
+
+func NewEmptyPkgData() *pkgData {
 	return &pkgData{
 		Funcs:      make(map[string]FuncDef),
 		Types:      make(map[string]TypeDef),
 		EnumValues: make(map[string]map[string]string),
+	}
+}
+
+func (pa *pkgArch) NewPkgData() *pkgData {
+	return &pkgData{
+		Funcs:       make(map[string]FuncDef),
+		Types:       make(map[string]TypeDef),
+		EnumValues:  make(map[string]map[string]string),
+		parseConfig: pa.parseConfig,
 	}
 }
 

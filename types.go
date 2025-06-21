@@ -2,13 +2,35 @@ package main
 
 import (
 	"fmt"
+	"go/token"
 	"go/types"
 	"strings"
 )
 
 type NameTypePair struct {
-	Name     string
+	Name     string `json:",omitempty"`
 	DataType string
+}
+
+func getDeclPosition(t types.Type) token.Pos {
+	switch dt := t.(type) {
+	case *types.Named:
+		return dt.Obj().Pos()
+	case *types.Alias:
+		dt.Obj().Pos()
+	case *types.TypeParam:
+		dt.Obj().Pos()
+	}
+	return token.NoPos
+}
+
+func isAnonType(t types.Type) bool {
+	switch dt := t.(type) {
+	case *types.Alias, *types.Named, *types.Basic, *types.Pointer, *types.Array, *types.Map, *types.Chan, *types.Slice, *types.TypeParam:
+		return dt == nil // is there a better way to avoid error because dt is not used?
+	default:
+		return true
+	}
 }
 
 func getTypeName(t types.Type) string {

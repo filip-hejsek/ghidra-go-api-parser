@@ -8,8 +8,10 @@ import (
 	"go/parser"
 	"go/token"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -149,6 +151,7 @@ func postMerge(archFilter func(string) bool, pkgArchs map[string]*pkgData, name 
 func pkgFilter(inCh <-chan string, outCh chan<- buildInfo, wg *sync.WaitGroup) {
 	fset := token.NewFileSet()
 	for path := range inCh {
+		//fmt.Printf("pkgFilter: %s\n", path)
 		astPkgs := check1(parser.ParseDir(fset, path, nil, parser.PackageClauseOnly|parser.ParseComments))
 
 		for key, astPkg := range astPkgs {
@@ -162,6 +165,7 @@ func pkgFilter(inCh <-chan string, outCh chan<- buildInfo, wg *sync.WaitGroup) {
 		}
 
 		for _, arch := range architectures {
+			//fmt.Printf("buildinfo: %s, %s\n", arch, path)
 			outCh <- buildInfo{arch: arch, path: path}
 		}
 	}
@@ -170,19 +174,22 @@ func pkgFilter(inCh <-chan string, outCh chan<- buildInfo, wg *sync.WaitGroup) {
 }
 
 func pkgBuild(inCh <-chan buildInfo, outCh chan<- pkgArch, wg *sync.WaitGroup) {
-	conf := packages.Config{
-		Mode: packages.NeedTypes | packages.NeedDeps | packages.NeedImports,
-	}
 
 	for bi := range inCh {
-		conf.Env = getEnv(bi.arch)
-		conf.Dir = bi.path
-		conf.ParseFile = parseDiscardFuncBody
+		conf := packages.Config{
+			Mode:      packages.NeedTypes | packages.NeedDeps | packages.NeedImports,
+			Env:       getEnv(bi.arch),
+			Dir:       bi.path,
+			ParseFile: parseDiscardFuncBody,
+			Fset:      token.NewFileSet(),
+		}
+		//fmt.Printf("\n\n\n\nparsing %s %s\n", bi.arch, bi.path)
 		newPkg := check1(packages.Load(&conf, bi.path))
+		//fmt.Printf("\n\n\n\ndone parsing %s %s\n", bi.arch, bi.path)
 		if len(newPkg) != 1 {
 			panic(len(newPkg))
 		}
-		outCh <- pkgArch{pkg: newPkg[0].Types, arch: bi.arch}
+		outCh <- pkgArch{pkg: newPkg[0].Types, parseConfig: &conf, arch: bi.arch}
 	}
 
 	wg.Done()
@@ -194,7 +201,7 @@ func pkgDeps(inCh <-chan pkgArch, outCh chan<- pkgArch, wg *sync.WaitGroup) {
 		for _, dep := range typeutil.Dependencies(pa.pkg) {
 			key := fmt.Sprintf("%s-%s", dep.Path(), pa.arch)
 			if !pkgSeen(key) {
-				outCh <- pkgArch{pkg: dep, arch: pa.arch}
+				outCh <- pkgArch{pkg: dep, parseConfig: pa.parseConfig, arch: pa.arch}
 			}
 		}
 	}
@@ -204,13 +211,19 @@ func pkgDeps(inCh <-chan pkgArch, outCh chan<- pkgArch, wg *sync.WaitGroup) {
 
 func pkgExtract(inCh <-chan pkgArch, outCh chan<- pkgDataArch, wg *sync.WaitGroup) {
 	for pa := range inCh {
-		pkg := newPkgData()
+		//fmt.Printf("pkgExtract in %s -- %s\n", pa.arch, pa.pkg.Name())
+
+		pkg := pa.NewPkgData()
 		scope := pa.pkg.Scope()
 		for _, name := range scope.Names() {
-			pkg.processObject(scope.Lookup(name))
+			scope := pa.pkg.Scope()
+			obj := scope.Lookup(name)
+			pkg.processObject(obj)
 		}
 
-		outCh <- pkgDataArch{pkgD: pkg, arch: pa.arch}
+		newPDA := pkgDataArch{pkgD: pkg, arch: pa.arch, packageName: pa.pkg.Path()}
+		fmt.Printf("pkgExtract out %s(%s), types/funcs: %d/%d\n", pa.pkg.Path(), pa.arch, len(pkg.Types), len(pkg.Funcs))
+		outCh <- newPDA
 	}
 
 	wg.Done()
@@ -226,10 +239,18 @@ func pkgSeen(key string) bool {
 func pkgMerge(inCh <-chan pkgDataArch, outPath string) map[string]*pkgData {
 	allPkgs := make(map[string]*pkgData, len(buildConstraints))
 	for _, arch := range architectures {
-		allPkgs[arch] = newPkgData()
+		allPkgs[arch] = NewEmptyPkgData()
 	}
 
+	var sortedPaArchs []pkgDataArch = make([]pkgDataArch, 0)
 	for pa := range inCh {
+		sortedPaArchs = append(sortedPaArchs, pa)
+	}
+	slices.SortStableFunc(sortedPaArchs, func(a pkgDataArch, b pkgDataArch) int {
+		return strings.Compare(a.arch+":"+a.packageName, b.arch+":"+b.packageName)
+	})
+
+	for _, pa := range sortedPaArchs {
 		allPkgs[pa.arch].MergeIn(pa.pkgD)
 	}
 
@@ -270,14 +291,23 @@ func closeChanWait[T any](wg *sync.WaitGroup, ch chan T) {
 const BUFSIZE = 1000
 
 var (
-	goVersion     string
-	getCgo        bool
-	startMS       int64 = time.Now().UnixMilli()
-	noReturnFuncs Set[string]
+	goVersion      string
+	getCgo         bool
+	startMS        int64 = time.Now().UnixMilli()
+	noReturnFuncs  Set[string]
+	sourceRoot     string
+	goModCacheDir  string
+	noReturnFile   string
+	outPath        string
+	archOverride   string
+	maxCpuOverride int
 )
 
-func lateInit() {
+func lateInit(archOverride string) {
 	architectures = getArchitectures()
+	if archOverride != "" {
+		architectures = []string{archOverride}
+	}
 	architectureSet = makeSet(architectures)
 	buildConstraints = getBuildConstraints()
 }
@@ -304,32 +334,46 @@ func readNoReturnFuncs(fname string) {
 	noReturnFuncs = makeSet(lines)
 }
 
+func getGoModCacheDir() string {
+	cmd := exec.Command("go", "env", "GOMODCACHE")
+	stdoutLines := strings.Split(string(check1(cmd.Output())), "\n")
+
+	return stdoutLines[0] + string(os.PathSeparator)
+}
+
 func main() {
-	var (
-		sourceRoot   string
-		noReturnFile string
-		outPath      string
-	)
 
 	flag.StringVar(&sourceRoot, "src", "", "path to directory with source code to examine")
 	flag.StringVar(&outPath, "out", "", "path to file to dump json results in")
 	flag.StringVar(&goVersion, "version", strings.Split(runtime.Version(), " ")[0], "go version to use, in go1.${minor}.${patch} format")
 	flag.BoolVar(&getCgo, "get_cgo", false, "get per-arch cgo definitions")
 	flag.StringVar(&noReturnFile, "noret", "", "path to text file with names of functions that do not return")
+	flag.StringVar(&archOverride, "arch", "", "single arch mode")
+	flag.IntVar(&maxCpuOverride, "maxcpu", 0, "max cpu core count")
 	flag.Parse()
 	if sourceRoot == "" || outPath == "" {
 		flag.PrintDefaults()
 		return
 	}
+	if !strings.HasSuffix(sourceRoot, "/") {
+		sourceRoot = sourceRoot + "/"
+	}
+
 	readNoReturnFuncs(noReturnFile)
 
 	//runtime.GOMAXPROCS(1)
-	numProcs := runtime.GOMAXPROCS(0)
+	numProcs := runtime.GOMAXPROCS(maxCpuOverride)
 
-	lateInit()
+	lateInit(archOverride)
 
 	absOutPath := check1(filepath.Abs(outPath))
 	check(os.Chdir(sourceRoot))
+	goModCacheDir = getGoModCacheDir()
+
+	fmt.Printf("sourceRoot: %s\n", sourceRoot)
+	fmt.Printf("goModCacheDir: %s\n", goModCacheDir)
+	fmt.Printf("arch list: %s\n", architectures)
+	fmt.Printf("cpu core count: %d\n", runtime.GOMAXPROCS(0))
 
 	dirChan := make(chan string, BUFSIZE)
 	filteredChan := make(chan buildInfo, BUFSIZE)

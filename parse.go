@@ -238,6 +238,13 @@ func (pkg *pkgData) processMethods(t types.Type) {
 }
 
 func (pkg *pkgData) processMethod(method types.Object) {
+	// A method reached through an instantiated type (e.g. HashTrieMap[any, any])
+	// has no receiver type params, but is recorded under the same name as the
+	// generic method, so whichever form is seen first (or merged last) would win.
+	// Always describe the generic method declaration instead.
+	if f, ok := method.(*types.Func); ok {
+		method = f.Origin()
+	}
 	sig := method.Type().(*types.Signature)
 	recvT := sig.Recv().Type()
 

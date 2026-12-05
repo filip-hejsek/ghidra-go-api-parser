@@ -289,8 +289,9 @@ func (pkg *pkgData) processMethod(method types.Object) {
 		return
 	}
 
-	recvTypeParams := typeParamsListToSlice(sig.RecvTypeParams())
-	//typeParams := typeParamsListToSlice(sig.TypeParams())
+	// receiver type params (generic receiver type) followed by the method's own
+	// type params (generic methods, Go 1.27+)
+	typeParams := append(typeParamsListToSlice(sig.RecvTypeParams()), typeParamsListToSlice(sig.TypeParams())...)
 
 	recvVarName := sig.Recv().Name()
 	if recvVarName == "" || recvVarName == "_" {
@@ -307,14 +308,14 @@ func (pkg *pkgData) processMethod(method types.Object) {
 
 	results := tupToSlice(sig.Results())
 
-	if len(recvTypeParams) != 0 {
+	if len(typeParams) != 0 {
 		methodflags |= FuncFlags_Generic
 	}
 
 	pkg.Funcs[methodName] = FuncDef{
 		Params:     realParams,
 		Results:    results,
-		TypeParams: recvTypeParams,
+		TypeParams: typeParams,
 		Flags:      methodflags,
 	}
 
